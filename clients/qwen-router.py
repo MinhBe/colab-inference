@@ -311,7 +311,7 @@ class Router:
         self.launches = {}                                  # id -> {"server", "ctx", "pin", "main", "used"}
         self.ratios = collections.deque(maxlen=20)          # bytes per token the servers counted lately
         self.changed = asyncio.Condition()
-        self.refreshing, self.refreshed = None, 0.0
+        self.refreshing, self.refreshed = None, float("-inf")      # never refreshed (0.0 only works once the machine has been up > REFRESH_EVERY)
         self.next_id, self.closing = 0, False
         self.listener = None                                # set by serve(); closed on /router/quit
         self.load_state()

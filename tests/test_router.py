@@ -252,7 +252,22 @@ def test_conversations_survive_a_router_restart(tmp_path):
     asyncio.run(run())
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Windows doesn't allow setting the segment size")
+def _kernel_honours_maxseg():
+    """The router sets TCP_MAXSEG *after* connecting (macOS refuses it before). Linux ignores a value set on a
+    connected socket and Windows refuses it, so there the test has nothing to check."""
+    if os.name == "nt":
+        return False
+    with socket.socket() as srv, socket.socket() as cli:
+        srv.bind(("127.0.0.1", 0)); srv.listen(1)
+        cli.connect(srv.getsockname())
+        try:
+            cli.setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, 1000)
+            return cli.getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG) == 1000
+        except OSError:
+            return False
+
+
+@pytest.mark.skipif(not _kernel_honours_maxseg(), reason="this OS doesn't let a socket set its segment size")
 def test_connections_to_tailnet_servers_use_small_segments(tmp_path):
     async def run():
         s = await FakeServer("a").start()
@@ -588,3 +603,10 @@ def test_subagents_only_go_to_servers_as_large_as_their_sessions_home(tmp_path):
         assert (await ask(port, chat(sub, system="claude subagent"), f"/l/{l2}/v1/chat/completions")).endswith(b"from kaggle")
         front.close()
     asyncio.run(run())
+
+
+def test_a_fresh_router_refreshes_even_just_after_boot(monkeypatch):
+    """monotonic() starts near 0 after a boot: `now - 0.0 > REFRESH_EVERY` must not hide the servers."""
+    rt = router.Router(discover=lambda: {}, state_file=Path("/nonexistent/conv.json"))
+    monkeypatch.setattr(router.time, "monotonic", lambda: 5.0)
+    assert router.time.monotonic() - rt.refreshed > router.REFRESH_EVERY

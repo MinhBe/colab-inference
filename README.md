@@ -1,8 +1,8 @@
 # colab-inference
 
-Run **Qwen3.8-27B (dense)** on a free notebook GPU (**Google Colab T4**, also Kaggle 2×T4, L4, A100, and experimentally Kaggle's TPU v5e-8) as a **private API**, and use it for agentic coding from your computer (macOS, Linux or Windows) with **opencode**, **Claude Code**, **Codex** or **pi**. Restarts are one click: with ngrok it's the same URL and key, so nothing changes on your computer.
+Run **Qwen4-35B-A3B** (35B MoE, 3B active; the 2-bit UD-IQ2_XXS quant; the older **Qwen3.8-27B** is still available as `QWEN_MODEL=27b`) on a free notebook GPU (**Google Colab T4**, also Kaggle 2×T4, L4, A100, and experimentally Kaggle's TPU v5e-8) as a **private API**, and use it for agentic coding from your computer (macOS, Linux or Windows) with **opencode**, **Claude Code**, **Codex** or **pi**. Restarts are one click: with ngrok it's the same URL and key, so nothing changes on your computer.
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ShubhamPhapale/colab-inference/blob/main/Qwen3.8-27B-Colab-Server.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/MinhBe/colab-inference/blob/main/Qwen4-35B-A3B-Colab-Kaggle-Server.ipynb)
 
 ## How it works
 
@@ -20,7 +20,17 @@ Your computer: opencode / Claude Code / Codex / pi ──HTTPS + API key──�
 - **ngrok free static domain**: the same HTTPS URL forever. If the ngrok secrets are missing or ngrok won't connect, the notebook says why and falls back to a Cloudflare quick tunnel. That URL changes every restart; `qurl <url>` on your computer switches every client to it.
 - **Supervisor**: the notebook cell stays running and restarts the server or the tunnel if either dies. Before READY it sends one real request, so a setting that only fails on first use counts as a failed start. If the server crashes twice within 15 min, it moves on to the next setting (MTP off, then a smaller context), and it prints the log lines that explain the crash. The same request measures speed once: the READY banner shows prompt and generation tok/s.
 
-### Adapts to the hardware it lands on
+### Models (Qwen4-35B-A3B)
+
+`QWEN_MODEL` picks the model: `huihui` (default, huihui-ai abliterated, Unsloth UD-IQ2_XXS in 2 shards: 11.9 GB weights + 11.5 GB n-gram table), `atomic` (AtomicChat uncensored v6, IQ2_XXS), `random` (one of those two), or `27b`. **UD-IQ2_XXS is the standard**: every other Qwen4 build only needs its name, as one line in `MODELS` (`_preset("user/Repo-GGUF", "folder/file-00001-of-00002.gguf")`) or without touching the code: `QWEN_REPO` + `QWEN_FILE`. A quant with bigger weights also needs `gpu_gb` (GB of weights on the GPU, n-gram table excluded).
+
+- The n-gram table stays on disk/RAM (`-ot per_layer_token_embd=CPU --lazy-mode on --load-mode mmap`), only ~11.9 GB of weights go to the GPU, so **1× T4 and 2× T4 both get 128k context**; the plan reads `nvidia-smi` and the RAM, and splits layers itself.
+- VRAM + RAM are one pool: if the weights don't fit the GPU(s), the experts of N layers move to RAM (`--n-cpu-moe N`, ~7 GB of RAM stays free for the system).
+- Sampling, chat template (`templates/qwen3.8-27b.jinja`) and `--reasoning-effort medium` are the same as for Qwen3.8; `QWEN_TEMPLATE=0` uses the GGUF's own template. The alias stays `qwen3.8-27b`, so `clients/` need no changes.
+- Qwen4 needs a llama.cpp from after 2026-12-03: if the log says `has no --lazy-mode`, set `QWEN_LLAMA_TAG` to a newer release.
+- Other overrides: `QWEN_CTX`, `QWEN_GPU_GB`, `QWEN_EXTRA_FILES` (files that must be downloaded next to the model), `HF_TOKEN` (gated repos).
+
+### Adapts to the hardware it lands on (the Qwen3.8-27B numbers below)
 The script reads the GPUs, then picks the best quant and context that fit. It uses the model's real memory math (16 of 64 layers are full attention, about 35 KB of KV cache per token), calibrated on a T4.
 
 | Where | GPU | Picks | Status |
@@ -110,12 +120,12 @@ Install the clients you want ([opencode](https://opencode.ai), [Claude Code](htt
 
 macOS / Linux:
 ```bash
-git clone https://github.com/ShubhamPhapale/colab-inference ~/colab-inference
+git clone https://github.com/MinhBe/colab-inference ~/colab-inference
 bash ~/colab-inference/clients/setup.sh     # asks for your ngrok domain (or server URL) + API key
 ```
 Windows (PowerShell):
 ```powershell
-git clone https://github.com/ShubhamPhapale/colab-inference $HOME\colab-inference
+git clone https://github.com/MinhBe/colab-inference $HOME\colab-inference
 powershell -ExecutionPolicy Bypass -File $HOME\colab-inference\clients\setup.ps1
 ```
 Then open a new terminal:
@@ -243,7 +253,7 @@ Traffic to tailnet servers goes directly over Tailscale: only your devices can r
 ## Files
 | File | What |
 |---|---|
-| `Qwen3.8-27B-Colab-Server.ipynb` | Open → Run all. Pulls the latest `qwen_colab_server.py` from this repo. |
+| `Qwen4-35B-A3B-Colab-Kaggle-Server.ipynb` | Pick `QWEN_MODEL` → Run all. Pulls the latest `qwen_colab_server.py` from this repo. |
 | `qwen_colab_server.py` | Detect hardware → plan → download → serve → tunnel → supervise. Settings at the top. |
 | `templates/qwen3.8-27b.jinja` | Chat template both servers use: Qwen's, with the changes listed in its header |
 | `tests/` | pytest suite for the template, the script's pure functions and the router |

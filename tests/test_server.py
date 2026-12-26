@@ -266,6 +266,7 @@ def test_model_read_straight_from_disk_only_when_ram_cannot_cache_it(tmp_path, m
         f.truncate(int(12.8e9))                                     # sparse: no disk used
     meminfo = tmp_path / "meminfo"
     meminfo.write_text(f"MemTotal:       {int(ram_gb * 2**20)} kB\nMemFree:  1 kB\n")
+    monkeypatch.setattr(server, "PROF", server.MODELS["27b"])      # the dense profile; Qwen4 always memory-maps
     monkeypatch.delenv("LLAMA_ARG_LOAD_MODE", raising=False)
     if by_hand:
         monkeypatch.setenv("LLAMA_ARG_LOAD_MODE", by_hand)
@@ -298,3 +299,66 @@ def test_pipeline_note_reads_the_last_attempt(tmp_path):
         f.write("I sched_reserve: pipeline parallelism enabled\n")                     # a later start
     assert "both GPUs" in server.pipeline_note(log)
     assert server.pipeline_note(tmp_path / "none.log") is None
+
+
+# ----------------------------- Qwen4 profiles (UD-IQ2_XXS is the standard) ---------------------------
+
+def test_preset_with_shards_downloads_every_shard():
+    p = server._preset("u/R", "dir/sub/Qwen4-X-Q3_K_M-00001-of-00003.gguf")
+    assert (p["subdir"], p["first"], p["quant"]) == ("dir/sub", "Qwen4-X-Q3_K_M-00001-of-00003.gguf", "Qwen4-X-Q3_K_M")
+    assert p["include"] == ["dir/sub/Qwen4-X-Q3_K_M-*-of-*.gguf"]
+    assert p["gpu_gb"] == 11.9 and p["temp"] == 1.0 and p["ot"] == "per_layer_token_embd=CPU"
+
+
+def test_preset_single_file_and_the_two_candidates():
+    p = server._preset("u/R", "model-IQ2_XXS.gguf")
+    assert p["subdir"] == "" and p["include"] == ["model-IQ2_XXS.gguf"] and p["quant"] == "model-IQ2_XXS"
+    assert server.MODELS["huihui"]["include"] == ["unsloth/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-*-of-*.gguf"]
+    assert server.MODELS["atomic"]["first"].endswith("v6-IQ2_XXS-GSQ.gguf")
+
+
+@pytest.fixture
+def qwen4(monkeypatch):
+    monkeypatch.setattr(server, "PROF", server.MODELS["huihui"])
+    monkeypatch.setattr(server, "CTX", 0)
+    monkeypatch.setattr(server, "CTX_STEPS", server.PROF["ctx_steps"])
+    sizes = {"unsloth/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf": 11.88e9,
+             "unsloth/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf": 11.52e9}
+    monkeypatch.setattr(server, "model_files", lambda: sizes)
+    monkeypatch.setattr(server, "host_ram", lambda: 27e9)
+    return server.PROF
+
+
+@pytest.mark.parametrize("gpus", [[T4], [T4, T4]])
+def test_ud_iq2_xxs_fits_one_or_two_t4_without_moving_experts_to_ram(qwen4, gpus):
+    p = server.plan_fixed(gpus)
+    assert p["ctx"] == 131072 and p["cpu_moe"] == 0
+    assert p["dl_size"] == pytest.approx(23.4e9) and len(p["files"]) == 2
+
+
+def test_a_bigger_quant_spills_experts_to_ram_on_one_t4_but_not_on_two(qwen4, monkeypatch):
+    monkeypatch.setitem(qwen4, "gpu_gb", 15.5)
+    one, two = server.plan_fixed([T4]), server.plan_fixed([T4, T4])
+    assert one["cpu_moe"] > 0 and two["cpu_moe"] == 0
+    assert "--n-cpu-moe" in server.server_cmd("s", "m", one["ctx"], True, 1024, cpu_moe=one["cpu_moe"])
+
+
+def test_a_fixed_ctx_from_the_author_wins_and_an_env_ctx_wins_over_it(qwen4, monkeypatch):
+    monkeypatch.setitem(qwen4, "ctx", 65536)
+    assert server.plan_fixed([T4])["ctx"] == 65536
+    monkeypatch.setattr(server, "CTX", 32768)
+    assert server.plan_fixed([T4])["ctx"] == 32768
+
+
+def test_qwen4_keeps_the_ngram_table_off_the_gpu_and_memory_maps_it(qwen4):
+    cmd = server.server_cmd("s", "m", 65536, False, 1024)
+    assert cmd[cmd.index("-ot") + 1] == "per_layer_token_embd=CPU"
+    assert cmd[cmd.index("--lazy-mode") + 1] == "on" and cmd[cmd.index("--load-mode") + 1] == "mmap"
+    assert cmd[cmd.index("--temp") + 1] == "1.0" and "--n-cpu-moe" not in cmd
+    assert server.direct_read("m") is False
+
+
+def test_cache_ram_follows_the_ram(monkeypatch):
+    for ram, mb in ((12.7e9, 2048), (20e9, 3072), (27e9, 4096)):
+        monkeypatch.setattr(server, "host_ram", lambda r=ram: r)
+        assert server.cache_ram_mb() == mb

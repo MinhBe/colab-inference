@@ -40,8 +40,8 @@ _QWEN4 = dict(   # Qwen4-35B-A3B: 40 layers, 10 of them full attention (2 KV hea
     overhead=1.2e9,                            # per GPU: CUDA context + compute buffers (MoE: a bit more than dense)
     ctx_steps=[262144, 196608, 131072, 98304, 65536, 49152, 32768, 24576, 16384],
     ctx_cap=131072,                            # auto context never goes above this (QWEN_CTX overrides)
-    template=None,                             # the model's own chat template (the repo's one is for Qwen3.8)
-    reasoning="",                              # empty = don't pass --reasoning-effort (set QWEN_REASONING to force)
+    template="templates/qwen3.8-27b.jinja",    # như tác giả: template của repo (Claude Code/Codex cần nó). QWEN_TEMPLATE=0 = dùng template trong GGUF
+    reasoning="medium",                        # như tác giả: low | medium | xhigh (QWEN_REASONING=  để không truyền cờ này)
     temp=1.0, top_p=0.95, top_k=20, min_p=0.0, # model card, thinking mode (profile ghi đè theo tác giả)
     ctx=0, ub=0,                               # 0 = tự tính theo GPU; số khác = ép đúng như tác giả (vẫn tự lùi nếu OOM)
     gpu_gb=0,                                  # >0: số GB trọng số nằm trên GPU (khi biết chắc), 0 = tự suy ra từ dung lượng file
@@ -50,7 +50,7 @@ _QWEN4 = dict(   # Qwen4-35B-A3B: 40 layers, 10 of them full attention (2 KV hea
     lazy=True,                                 # --lazy-mode on: read that table's rows on demand
     no_dio=True,                               # needs memory-mapping, never --load-mode dio
     mtp=True,                                  # try MTP first, fall back to off if the model has no MTP head
-    ladder=False, quant="IQ2_XXS", alias="qwen4-35b-a3b")
+    ladder=False, quant="IQ2_XXS", alias="qwen3.8-27b")   # alias giữ tên của tác giả: clients/ không phải sửa gì
 def _preset(repo, file, quant=None):
     """Chuẩn = UD-IQ2_XXS (huihui-ai / Unsloth): mọi thông số lấy từ _QWEN4. Chỉ cần repo + đường dẫn file .gguf
     (với file chia shard -00001-of-0000N thì điền shard 1: các shard còn lại tự được tải)."""
@@ -99,8 +99,8 @@ LLAMA_TAG   = os.environ.get("QWEN_LLAMA_TAG", "b12966")   # Qwen4 needs a build
 # It also keeps 2 copies for pipeline parallelism (fits next to the model on 2x T4; the default 4 doesn't).
 PREBUILT    = "https://github.com/ShubhamPhapale/colab-inference/releases/download"
 PREBUILT_CC = {"75"}
-REPO_RAW    = "https://raw.githubusercontent.com/ShubhamPhapale/colab-inference/main"
-TEMPLATE    = PROF["template"]                # chat template both servers use
+REPO_RAW    = "https://raw.githubusercontent.com/MinhBe/colab-inference/main"   # repo của bạn: template/script lấy từ đây
+TEMPLATE    = None if os.environ.get("QWEN_TEMPLATE") == "0" else PROF["template"]                # chat template both servers use
 NAME        = os.environ.get("QWEN_NAME", "")               # tailnet name qwen-<NAME>; default <platform>-<gpu>
 LOG_MAX_BYTES = 50 << 20     # a log past this size is rotated: <name>.log.1 .. .<LOG_KEEP>, oldest dropped
 LOG_KEEP      = 3
