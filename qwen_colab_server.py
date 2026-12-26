@@ -16,7 +16,8 @@ Secrets (Colab: key icon "Secrets"; Kaggle: Add-ons -> Secrets; elsewhere: env v
                    can find and pick among several running servers (see README)
   HF_TOKEN         optional; on a TPU, a token with write access keeps the compiled TPU graphs in a
                    private Hugging Face repo, so later starts skip compiling (~20-40 min)
-Overrides (env vars or edit below): QWEN_QUANT=IQ3_XS  QWEN_CTX=32768  QWEN_REASONING=medium
+Model: QWEN_MODEL=huihui | atomic | 27b   (Qwen4-35B-A3B IQ2_XXS from huihui-ai / AtomicChat, or the old 27B)
+Overrides (env vars or edit below): QWEN_LLAMA_TAG=bXXXX  QWEN_GPU_GB=12  QWEN_EXTRA_FILES=a.gguf  QWEN_QUANT=IQ3_XS  QWEN_CTX=32768  QWEN_REASONING=medium
                                     QWEN_NAME=my-t4 (tailnet name: qwen-my-t4)
                                     QWEN_LOG_DIR=/content/drive/MyDrive/qwen-logs (keep logs off the VM)
                                     TPU: QWEN_VLLM_TPU=latest (newest release; its first start compiles)
@@ -31,13 +32,66 @@ from pathlib import Path
 T0 = time.time()
 
 # ----------------------------- config --------------------------------------
-HF_REPO     = "bartowski/Qwen3.8-27B-GGUF"
-MODEL_ALIAS = "qwen3.8-27b"
+# QWEN_MODEL picks the model:  huihui | atomic | 27b   (Qwen4 = 35B MoE, 3B active; 27b = the old default)
+# Model nào cũng tự thích ứng 1x hay 2x GPU (đọc nvidia-smi). QWEN_MODEL=<tên profile> | random (mặc định: huihui)
+_QWEN4 = dict(   # Qwen4-35B-A3B: 40 layers, 10 of them full attention (2 KV heads x 256), 30 Gated DeltaNet
+    kv=10 * 2 * 2 * 256 * 34 / 32 + 700,       # q8_0 K+V (~10.9 KB/token) + pooled indexer keys
+    state=30 * 32 * 128 * 128 * 4,             # DeltaNet recurrent state ~= 63 MB per slot
+    overhead=1.2e9,                            # per GPU: CUDA context + compute buffers (MoE: a bit more than dense)
+    ctx_steps=[262144, 196608, 131072, 98304, 65536, 49152, 32768, 24576, 16384],
+    ctx_cap=131072,                            # auto context never goes above this (QWEN_CTX overrides)
+    template=None,                             # the model's own chat template (the repo's one is for Qwen3.8)
+    reasoning="",                              # empty = don't pass --reasoning-effort (set QWEN_REASONING to force)
+    temp=1.0, top_p=0.95, top_k=20, min_p=0.0, # model card, thinking mode (profile ghi đè theo tác giả)
+    ctx=0, ub=0,                               # 0 = tự tính theo GPU; số khác = ép đúng như tác giả (vẫn tự lùi nếu OOM)
+    gpu_gb=0,                                  # >0: số GB trọng số nằm trên GPU (khi biết chắc), 0 = tự suy ra từ dung lượng file
+    extra_args=[],                             # cờ llama-server riêng của tác giả, vd ["--spec-draft-n-max", "3"]
+    ot="per_layer_token_embd=CPU",             # the ~11.5 GB n-gram (PLE/Engram) table stays on CPU/disk, not VRAM
+    lazy=True,                                 # --lazy-mode on: read that table's rows on demand
+    no_dio=True,                               # needs memory-mapping, never --load-mode dio
+    mtp=True,                                  # try MTP first, fall back to off if the model has no MTP head
+    ladder=False, quant="IQ2_XXS", alias="qwen4-35b-a3b")
+def _preset(repo, file, quant=None):
+    """Chuẩn = UD-IQ2_XXS (huihui-ai / Unsloth): mọi thông số lấy từ _QWEN4. Chỉ cần repo + đường dẫn file .gguf
+    (với file chia shard -00001-of-0000N thì điền shard 1: các shard còn lại tự được tải)."""
+    sub, _, first = file.rpartition("/")
+    shard = re.search(r"-\d{5}-of-\d{5}\.gguf$", first)
+    inc = [(sub + "/" if sub else "") + first[:shard.start()] + "-*-of-*.gguf"] if shard else [file]
+    return dict(_QWEN4, repo=repo, subdir=sub, first=first, include=inc, gpu_gb=11.9,   # 11.9 GB = trọng số UD-IQ2_XXS
+                quant=quant or re.sub(r"(-\d{5}-of-\d{5})?\.gguf$", "", first))
+
+
+MODELS = {
+    # ===== ĐỔI TÊN Ở ĐÂY: mỗi dòng = (repo, đường dẫn file trong repo) =====
+    "huihui": _preset("huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF",
+                      "unsloth/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf"),   # bản gốc chuẩn (23,4 GB)
+    "atomic": _preset("AtomicChat/Qwen4-35B-A3B-Uncensored-GSQ-RCO-GGUF",
+                      "Qwen4-35B-A3B-Uncensored-v6-IQ2_XXS-GSQ.gguf"),
+    # "ten-moi": _preset("user/Repo-GGUF", "thu-muc/file-00001-of-00002.gguf"),
+    "27b": dict(kv=16 * 2 * 4 * 256 * 34 / 32, state=48 * 48 * 128 * 128 * 4, overhead=0.95e9,
+                top_p=0.95, top_k=20, min_p=0.0, ctx=0, ub=0, gpu_gb=0, extra_args=[],
+                ctx_steps=[131072, 98304, 65536, 49152, 40960, 32768, 24576, 16384], ctx_cap=131072,
+                template="templates/qwen3.8-27b.jinja", reasoning="medium", temp=0.6, ot="", lazy=False,
+                no_dio=False, mtp=True, ladder=True, quant="auto", alias="qwen3.8-27b",
+                repo="bartowski/Qwen3.8-27B-GGUF"),
+}
+if os.environ.get("QWEN_REPO") and os.environ.get("QWEN_FILE"):          # thử bản khác mà không sửa code
+    MODELS["custom"] = _preset(os.environ["QWEN_REPO"], os.environ["QWEN_FILE"])
+    os.environ.setdefault("QWEN_MODEL", "custom")
+MODEL_KEY = (os.environ.get("QWEN_MODEL") or "huihui").strip().lower()
+if MODEL_KEY == "random":
+    import random
+    MODEL_KEY = random.choice([k for k, v in MODELS.items() if not v["ladder"]])
+if MODEL_KEY not in MODELS:
+    sys.exit(f"!! QWEN_MODEL={MODEL_KEY!r}: pick one of {', '.join(MODELS)}")
+PROF = MODELS[MODEL_KEY]
+HF_REPO     = PROF["repo"]
+MODEL_ALIAS = os.environ.get("QWEN_ALIAS", PROF["alias"])
 QUANT       = os.environ.get("QWEN_QUANT", "auto")        # auto | e.g. IQ3_XS, Q4_K_M, Q6_K
 CTX         = int(os.environ.get("QWEN_CTX", "0"))        # 0 = auto (largest sensible that fits)
-REASONING   = os.environ.get("QWEN_REASONING", "medium")     # low|medium|xhigh (GPU; see templates/)
+REASONING   = os.environ.get("QWEN_REASONING", PROF["reasoning"])     # low|medium|xhigh (GPU; see templates/)
 PORT        = 8091                                     # 8080 is taken by Colab itself
-LLAMA_TAG   = "b12966"
+LLAMA_TAG   = os.environ.get("QWEN_LLAMA_TAG", "b12966")   # Qwen4 needs a build from after 2026-12-03
 # llama.cpp built by .github/workflows/llama-build.yml (release llama-<tag>-native) with native kernels for the
 # T4 (sm_75), for which the official build only ships PTX: the driver would compile it at every start (~2-3 min).
 # (The official build also has only PTX for P100 sm_60 and A100 sm_80; add them to the workflow if ever used. It
@@ -46,7 +100,7 @@ LLAMA_TAG   = "b12966"
 PREBUILT    = "https://github.com/ShubhamPhapale/colab-inference/releases/download"
 PREBUILT_CC = {"75"}
 REPO_RAW    = "https://raw.githubusercontent.com/ShubhamPhapale/colab-inference/main"
-TEMPLATE    = "templates/qwen3.8-27b.jinja"                # chat template both servers use
+TEMPLATE    = PROF["template"]                # chat template both servers use
 NAME        = os.environ.get("QWEN_NAME", "")               # tailnet name qwen-<NAME>; default <platform>-<gpu>
 LOG_MAX_BYTES = 50 << 20     # a log past this size is rotated: <name>.log.1 .. .<LOG_KEEP>, oldest dropped
 LOG_KEEP      = 3
@@ -55,12 +109,12 @@ STATUS_EVERY  = 300          # seconds between status lines in supervisor.log
 # ----------------------------- GPU memory model ----------------------------
 # Qwen3.8-27B architecture (config.json): 16 of 64 layers are full attention, 4 KV heads x 256 dim;
 # the other 48 are linear attention with a fixed-size recurrent state per sequence.
-KV_BYTES_PER_TOKEN = 16 * 2 * 4 * 256 * 34 / 32          # q8_0 K+V cache  ~= 34.8 KB/token
-STATE_BYTES_PER_SEQ = 48 * 48 * 128 * 128 * 4            # recurrent state ~= 151 MB per slot
+KV_BYTES_PER_TOKEN = PROF["kv"]          # q8_0 K+V cache  ~= 34.8 KB/token
+STATE_BYTES_PER_SEQ = PROF["state"]            # recurrent state ~= 151 MB per slot
 N_SLOTS = 2                                              # main agent + side requests (titles etc.)
 # Calibrated on a Colab T4 (48k ctx, ubatch 1024, MTP): nvidia-smi total minus what's
 # actually usable, plus CUDA context, compute buffers and the MTP draft context.
-GPU_OVERHEAD = 0.95e9                                    # per GPU
+GPU_OVERHEAD = PROF["overhead"]                                    # per GPU
 SAFETY = 0.3e9                                           # headroom
 # Multi-GPU: llama.cpp splits layers evenly, but the LAST GPU also holds the output layer and the
 # MTP draft context's compute buffer (2860 MiB at ubatch 2048 on Kaggle 2x T4, measured), so it
@@ -69,7 +123,7 @@ LAST_GPU_EXTRA = 0.8e9                                   # output layer + cuBLAS
 MTP_DRAFT_PER_1K_UB = 1.45e9                             # MTP draft compute buffer per 1024 ubatch
 # Best quality first. Never go below IQ3_XXS: tool-calling falls apart at 2-bit.
 QUANT_LADDER = ["Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "IQ4_XS", "IQ3_M", "IQ3_XS", "IQ3_XXS"]
-CTX_STEPS = [131072, 98304, 65536, 49152, 40960, 32768, 24576, 16384]
+CTX_STEPS = PROF["ctx_steps"]
 MIN_GOOD_CTX = 32768        # agentic coding (opencode's prompt + tools ~10k) needs at least this
 
 # ----------------------------- TPU settings --------------------------------
@@ -238,6 +292,8 @@ if not API_KEY:
 def chat_template():
     """The repo's Qwen3.8 chat template (its header lists what differs from Qwen's): next to this
     script in a clone, else fetched from the repo the same way the notebook fetches the script."""
+    if not TEMPLATE:
+        return None                       # Qwen4: the GGUF's own template
     here = Path(__file__).resolve().parent / TEMPLATE
     if here.exists():
         return here
@@ -292,7 +348,64 @@ def need(size, ctx):
     return size + ctx * KV_BYTES_PER_TOKEN + N_SLOTS * STATE_BYTES_PER_SEQ
 
 
+def model_files():
+    """{repo path: size} of the files in this profile's folder, from Hugging Face's API ({} if it fails)."""
+    sub = PROF.get("subdir", "")
+    url = f"https://huggingface.co/api/models/{HF_REPO}/tree/main" + (f"/{sub}" if sub else "")
+    hdr = {"Authorization": f"Bearer {secret('HF_TOKEN')}"} if secret("HF_TOKEN") else {}
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=hdr), timeout=30) as r:
+            return {f["path"]: f.get("size", 0) for f in json.load(r) if f.get("type") == "file"}
+    except Exception as e:
+        log(f"!! could not list {HF_REPO}/{sub} ({e}); using default sizes")
+        return {}
+
+
+def plan_fixed(g):
+    """One fixed GGUF (Qwen4): the n-gram table stays off the GPU, so VRAM holds the main weights + KV."""
+    budget = sum(x["vram"] for x in g) - GPU_OVERHEAD * len(g) - SAFETY
+    sizes = model_files()
+    rel = (PROF["subdir"] + "/" if PROF["subdir"] else "") + PROF["first"]
+    first = sizes.get(rel, 0)
+    extra = [x.strip() for x in os.environ.get("QWEN_EXTRA_FILES", "").split(",") if x.strip()]
+    pats = list(PROF["include"]) + extra
+    stem = lambda x: re.sub(r"-\d{5}-of-\d{5}\.gguf$", "", x)
+    shards = [rel] + sorted(pth for pth in sizes if pth != rel and pth.endswith(".gguf")
+                            and re.search(r"-\d{5}-of-\d{5}\.gguf$", pth) and stem(pth) == stem(rel))
+    total = sum(sizes.get(x, 0) for x in shards)
+    if os.environ.get("QWEN_GPU_GB") or PROF["gpu_gb"]:
+        gpu = float(os.environ.get("QWEN_GPU_GB") or PROF["gpu_gb"]) * 1e9
+    elif len(shards) > 1:
+        gpu = first                                  # shard 1 = weights, the rest = n-gram table
+    elif first > 16e9:
+        gpu = first - 11.5e9                         # single file with the n-gram table inside
+    else:
+        gpu = first or 12e9
+    if not first:
+        gpu, total = gpu or 12e9, total or 23.5e9
+    # VRAM + RAM as one pool: if the weights + a 65k context don't fit the GPUs, move whole MoE layers' experts to
+    # host RAM (--n-cpu-moe N). ~1/40 of the weights per layer; keep ~7 GB of RAM for the OS, prompt cache, page cache.
+    cpu_moe, per_layer = 0, gpu / 40
+    want = min(CTX or PROF["ctx"] or 65536, 65536)
+    if need(gpu, want) > budget:
+        cpu_moe = int((need(gpu, want) - budget) / (per_layer * 0.9)) + 1
+        ram_room = host_ram() - 7e9
+        if cpu_moe * per_layer > ram_room:
+            log(f"!! needs {cpu_moe} MoE layers in RAM ({cpu_moe * per_layer / 1e9:.1f} GB) but only ~{max(ram_room, 0) / 1e9:.1f} GB RAM is free")
+            cpu_moe = max(int(ram_room / per_layer), 0)
+        log(f">> weights don't fit the GPU(s): experts of {cpu_moe} layers go to RAM (--n-cpu-moe {cpu_moe})")
+    gpu_eff = gpu - cpu_moe * per_layer
+    cap = CTX or PROF["ctx_cap"]
+    ctx = CTX or PROF["ctx"] or next((c for c in CTX_STEPS if c <= cap and need(gpu_eff, c) <= budget), CTX_STEPS[-1])
+    if need(gpu_eff, CTX_STEPS[-1]) > budget:
+        log(f"!! weights {gpu/1e9:.1f} GB + minimum context don't fit in {budget/1e9:.1f} GB of VRAM: expect an out-of-memory.")
+    return dict(quant=PROF["quant"], file=rel, files=shards, include=pats, size=gpu_eff, dl_size=total or gpu,
+                ctx=ctx, budget=budget, cpu_moe=cpu_moe)
+
+
 def plan(g):
+    if not PROF["ladder"]:
+        return plan_fixed(g)
     budget = sum(x["vram"] for x in g) - GPU_OVERHEAD * len(g) - SAFETY
     sizes = quant_sizes()
     ladder = [q for q in QUANT_LADDER if q in sizes]
@@ -389,6 +502,20 @@ def install_llama(cc):
     return server, ld
 
 
+def check_llama_flags(server, ld):
+    """Warn early if this llama.cpp build is too old for the Qwen4 flags (instead of 4 identical failed starts)."""
+    if not PROF["lazy"]:
+        return
+    try:
+        r = subprocess.run([str(server), "--help"], capture_output=True, text=True, timeout=90,
+                           env=dict(os.environ, LD_LIBRARY_PATH=ld))
+        if "--lazy-mode" not in r.stdout + r.stderr:
+            log(f"!! llama.cpp {LLAMA_TAG} has no --lazy-mode: too old for Qwen4. Set QWEN_LLAMA_TAG to a newer "
+                "release tag (github.com/ggml-org/llama.cpp/releases) and run again.")
+    except Exception as e:
+        log(f"   (could not check llama-server flags: {e})")
+
+
 def sees_gpu(server, ld):
     out = subprocess.run([str(server), "--list-devices"], capture_output=True, text=True,
                          env=dict(os.environ, LD_LIBRARY_PATH=ld)).stdout
@@ -410,6 +537,8 @@ def hf_env():
 
 
 def install_model(p):
+    if not PROF["ladder"]:
+        return install_model_fixed(p)
     path = ROOT / "models" / p["file"]
     if path.exists():
         return path
@@ -424,12 +553,49 @@ def install_model(p):
     return path
 
 
+def install_model_fixed(p):
+    root = ROOT / "models" / MODEL_KEY
+    path = root / p["file"]
+    have = lambda f: (root / f).exists()
+    if all(have(f) for f in p["files"]) and not os.environ.get("QWEN_EXTRA_FILES"):
+        return path
+    models = ROOT / "models"
+    if models.exists():
+        for d in models.iterdir():                  # switched model: free the disk (each is ~12-23 GB)
+            if d.is_dir() and d != root:
+                shutil.rmtree(d, ignore_errors=True)
+    root.mkdir(parents=True, exist_ok=True)
+    free = shutil.disk_usage(root).free
+    if free < p["dl_size"] + 2e9:
+        sys.exit(f"!! {free/1e9:.0f} GB free in {root}, need ~{p['dl_size']/1e9:.0f} GB for the model.")
+    t0 = time.time()
+    sh([hf_cli(), "download", HF_REPO, "--include", *p["include"], "--local-dir", str(root)], env=hf_env())
+    secs = time.time() - t0
+    log(f">> model downloaded in {secs:.0f} s ({p['dl_size'] / max(secs, 1) / 1e6:.0f} MB/s)")
+    if not path.exists():
+        sys.exit(f"!! {p['file']} is not in {HF_REPO} (checked {root}); fix PROF['first'] or the repo name.")
+    return path
+
+
+def host_ram():
+    try:
+        return next(int(l.split()[1]) * 1024 for l in open("/proc/meminfo") if l.startswith("MemTotal:"))
+    except (OSError, StopIteration, ValueError):
+        return 12e9
+
+
+def cache_ram_mb():
+    """Host-RAM prompt cache, scaled to the RAM (Colab 12 GB: 2 GB, ~27 GB Kaggle/Colab high-RAM: 4 GB)."""
+    ram = host_ram()
+    return 2048 if ram < 16e9 else 3072 if ram < 24e9 else 4096
+
+
 def direct_read(model, meminfo="/proc/meminfo"):
     """Read the model straight from disk (llama.cpp --load-mode dio) when RAM can't keep it cached, e.g. a Colab
     T4 (12.7 GB RAM, 12.8 GB model): memory-mapping it then pages it in piece by piece, about half the disk's
     speed (101 s vs 54 s measured). With room to spare (Kaggle, 29 GB), the file is still in RAM from the
     download and memory-mapping is faster. LLAMA_ARG_LOAD_MODE set by hand wins."""
-    if os.environ.get("LLAMA_ARG_LOAD_MODE"):
+    if os.environ.get("LLAMA_ARG_LOAD_MODE") or PROF["no_dio"]:
         return False
     try:
         total = next(int(l.split()[1]) * 1024 for l in open(meminfo) if l.startswith("MemTotal:"))
@@ -438,7 +604,7 @@ def direct_read(model, meminfo="/proc/meminfo"):
         return False
 
 
-def server_cmd(server, model, ctx, mtp, ubatch, tmpl=None, ts=None, dio=False):
+def server_cmd(server, model, ctx, mtp, ubatch, tmpl=None, ts=None, dio=False, cpu_moe=0):
     cmd = [str(server), "-m", str(model), "--alias", MODEL_ALIAS,
            "--host", "127.0.0.1", "--port", str(PORT), "--api-key", API_KEY,
            "-ngl", "all", "-fa", "on",
@@ -447,11 +613,23 @@ def server_cmd(server, model, ctx, mtp, ubatch, tmpl=None, ts=None, dio=False):
            "-ub", str(ubatch), "-b", str(4 * ubatch if ts else max(2048, ubatch)),
                                                             # multi-GPU (ts): 4 ubatches a batch, so GPU 0
                                                             # reads the next while GPU 1 finishes one
-           "--cache-ram", "4096",                           # host-RAM prompt cache
-           "--jinja", "--reasoning-effort", REASONING,
-           "--temp", "0.6", "--top-p", "0.95", "--top-k", "20", "--min-p", "0",
+           "--cache-ram", str(cache_ram_mb()),              # host-RAM prompt cache
+           "--jinja",
+           "--temp", str(PROF["temp"]), "--top-p", str(PROF["top_p"]), "--top-k", str(PROF["top_k"]),
+           "--min-p", str(PROF["min_p"]),
            "--no-ui", "--no-mmproj",                        # API only: no web chat page on the public URL
            "--log-prefix", "--log-colors", "off"]           # I/W/E level on each line, no colour codes
+    if REASONING:
+        cmd += ["--reasoning-effort", REASONING]
+    cmd += [str(x) for x in PROF["extra_args"]]
+    if PROF["ot"]:
+        cmd += ["-ot", PROF["ot"]]                          # keep the n-gram table out of VRAM
+    if cpu_moe:
+        cmd += ["--n-cpu-moe", str(cpu_moe)]               # experts of the first N layers live in host RAM
+    if PROF["lazy"]:
+        cmd += ["--lazy-mode", "on"]
+    if PROF["no_dio"]:
+        cmd += ["--load-mode", "mmap"]
     if mtp:
         cmd += ["--spec-type", "draft-mtp"]
     if ts:
@@ -1159,6 +1337,7 @@ def main_gpu():
     with ThreadPoolExecutor(max_workers=1) as pool:             # download the model while installing llama.cpp
         model_job = pool.submit(install_model, p)
         server, ld = install_llama(cc)
+        check_llama_flags(server, ld)
         model = model_job.result()
     tmpl = chat_template()
 
@@ -1166,9 +1345,15 @@ def main_gpu():
     spare = p["budget"] - need(p["size"], p["ctx"])
     # 1024 is already inside GPU_OVERHEAD. 2048 is faster but doubles the MTP draft buffer, which on
     # multi-GPU all lands on the last GPU: try it first, the self-test drops to 1024 if it doesn't fit.
-    ubs = [2048, 1024] if spare > 1.5e9 else [1024]
-    attempts = [dict(ctx=p["ctx"], mtp=m, ub=u) for m in (True, False) for u in ubs]
-    attempts += [dict(ctx=c, mtp=True, ub=1024) for c in CTX_STEPS if c < p["ctx"]][:3]
+    ubs = [PROF["ub"]] if PROF["ub"] else [2048, 1024] if spare > 1.5e9 else [1024]
+    mtps = (True, False) if PROF["mtp"] else (False,)
+    attempts = [dict(ctx=p["ctx"], mtp=m, ub=u) for m in mtps for u in ubs]
+    attempts += [dict(ctx=c, mtp=m, ub=1024) for c in [c for c in CTX_STEPS if c < p["ctx"]][:3] for m in mtps]
+    cm = p.get("cpu_moe", 0)
+    for a in attempts:
+        a["cpu_moe"] = cm
+    if PROF["lazy"] and host_ram() > 20e9:               # last resort on a tight GPU: 6 more layers' experts to RAM
+        attempts.append(dict(ctx=min(p["ctx"], 65536), mtp=False, ub=1024, cpu_moe=cm + 6))
     for a in attempts:
         a["ts"] = tensor_split(g, a["mtp"], a["ub"])
 
@@ -1181,7 +1366,8 @@ def main_gpu():
     def start(a):
         log(f">> llama-server ctx={a['ctx']} mtp={a['mtp']} ubatch={a['ub']}"
             + (f" split={a['ts']}" if a["ts"] else "") + f"  (log: {server_log})")
-        return popen_stamped(server_cmd(server, model, a["ctx"], a["mtp"], a["ub"], tmpl, a["ts"], dio), server_log,
+        return popen_stamped(server_cmd(server, model, a["ctx"], a["mtp"], a["ub"], tmpl, a["ts"], dio,
+                                       a.get("cpu_moe", 0)), server_log,
                              env=env)
 
     serve(start, attempts, p, server_log)
